@@ -19,6 +19,8 @@ Dependencies:
 - `pip install tiktoken` for OpenAI's fast BPE code <3
 - `pip install wandb` for optional logging <3
 - `pip install tqdm`
+- `pip install pynvml` for the `gpu_twin` GPU power/latency capture tool (only needed if you use `--capture=True`, see [gpu_twin](#gpu_twin-gpu-power--latency-capture) below)
+- `pip install pyarrow` optional, for `gpu_twin` to write `.parquet` instead of falling back to `.jsonl`
 
 ## usage
 
@@ -102,6 +104,35 @@ This creates a much smaller Transformer (4 layers, 4 heads, 64 embedding size), 
 ## benchmarking
 
 For model benchmarking `bench.py` might be useful. It's identical to what happens in the meat of the training loop of `train.py`, but omits much of the other complexities.
+
+## gpu_twin: GPU power & latency capture
+
+This fork adds `gpu_twin/`, a capture tool that runs alongside `bench.py` to record GPU power draw and step latency (plus the driver metrics needed to explain their variance), so the data can be used to train a performance/power "digital twin" — a model that predicts how the GPU responds to changes in workload parameters like batch size, sequence length, model size, dtype, or `torch.compile`.
+
+It's opt-in and pure Python — no CUDA toolkit or native build step required:
+
+- **NVML** (`pynvml`) for power draw, clocks, temperature, utilization, memory, and throttle state, polled on a background thread independent of the training loop's pace.
+- **CUDA Runtime API** (via `torch`) for step timing (`torch.cuda.synchronize()`-bounded phases) and peak memory (`torch.cuda.max_memory_allocated()`).
+- A kernel-timeline tier via `torch.profiler`/Kineto (which itself drives the CUPTI Activity API under the hood) is planned but not yet wired in — see [`gpu_twin/METRICS.md`](gpu_twin/METRICS.md) for the full metric list, exactly which native API each metric wraps, and current implementation status.
+
+Run it with:
+
+```
+$ python bench.py --capture=True
+```
+
+This writes one directory per run to `gpu_twin/captures/<run_id>/`:
+
+```
+run_manifest.json    # static config: model/workload params, hardware, driver/CUDA/PyTorch versions
+iterations.parquet   # one row per step: phase timings, loss/lr, power, energy, peak memory
+nvml_samples.parquet # raw NVML polling series (own timestamps, joined to iterations by time window)
+events.parquet       # sparse markers, e.g. compile_triggered
+```
+
+(`.jsonl` instead of `.parquet` if `pyarrow` isn't installed.) Override the capture directory or NVML poll rate the same way as any other `bench.py` setting, e.g. `--capture_dir=my_captures --capture_nvml_hz=50`.
+
+This is an early proof of concept: it only instruments `bench.py` (not `train.py`), targets a single GPU, and doesn't yet break down time per-kernel. On a machine with no NVIDIA GPU/driver, it degrades gracefully — NVML sampling is simply skipped and the power/energy columns come back empty — but it hasn't been run end-to-end against real hardware yet, so validate on your GPU box before trusting the numbers.
 
 ## efficiency notes
 
